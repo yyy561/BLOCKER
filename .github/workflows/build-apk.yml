@@ -1,4 +1,4 @@
-name: Build Proteccion v2 APK
+name: Build BLOCKER Android 14 APK
 
 on:
   push:
@@ -16,6 +16,7 @@ jobs:
           bash p1.sh
           bash p2.sh
           bash p3.sh
+          bash p4.sh
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -23,28 +24,36 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Download AI Models (NSFW + Female Detector)
+      - name: Download AI Models & Adult Blocklist
         run: |
           mkdir -p app/src/main/assets
           curl -fL "https://github.com/GantMan/nsfw_model/releases/download/1.1.0/nsfw_mobilenet_v2_140_224.zip" -o /tmp/nsfw.zip
           unzip -o /tmp/nsfw.zip -d /tmp/nsfw_ex
           find /tmp/nsfw_ex -name "*.tflite" -exec cp {} app/src/main/assets/nsfw_model.tflite \;
           test -s app/src/main/assets/nsfw_model.tflite
+
           curl -fL "https://files.seeedstudio.com/sscma/model_zoo/detection/gender/gender_detection_float32.tflite" -o app/src/main/assets/gender_detection.tflite
           test -s app/src/main/assets/gender_detection.tflite
+
+          curl -fL "https://storage.googleapis.com/download.tensorflow.org/models/tflite/coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip" -o /tmp/person.zip
+          unzip -o /tmp/person.zip -d /tmp/person_ex
+          cp /tmp/person_ex/detect.tflite app/src/main/assets/person_detector.tflite
+          test -s app/src/main/assets/person_detector.tflite
+
+          curl -fsSL "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/porn/hosts" -o app/src/main/assets/adult_domains.txt || true
 
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Build Proteccion v2 APK
+      - name: Build BLOCKER APK
         run: |
           gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk Proteccion-v2-Android14.apk
+          cp app/build/outputs/apk/debug/app-debug.apk BLOCKER-Android14.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Proteccion-v2-Android14-APK
-          path: Proteccion-v2-Android14.apk
+          name: BLOCKER-Android14-APK
+          path: BLOCKER-Android14.apk

@@ -11,31 +11,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check v2 scripts ready
-        id: check
-        run: |
-          if grep -q "PROTECCION_V2" p1.sh 2>/dev/null && grep -q "PROTECCION_V2" p2.sh 2>/dev/null && grep -q "PROTECCION_V2" p3.sh 2>/dev/null; then
-            echo "ready=true" >> $GITHUB_OUTPUT
-          else
-            echo "ready=false" >> $GITHUB_OUTPUT
-          fi
-
       - name: Prepare project files
-        if: steps.check.outputs.ready == 'true'
         run: |
           bash p1.sh
           bash p2.sh
           bash p3.sh
 
       - name: Setup JDK 17
-        if: steps.check.outputs.ready == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Download AI Models (NSFW + Female Detector)
-        if: steps.check.outputs.ready == 'true'
         run: |
           mkdir -p app/src/main/assets
           curl -fL "https://github.com/GantMan/nsfw_model/releases/download/1.1.0/nsfw_mobilenet_v2_140_224.zip" -o /tmp/nsfw.zip
@@ -46,19 +34,16 @@ jobs:
           test -s app/src/main/assets/gender_detection.tflite
 
       - name: Setup Gradle 8.9
-        if: steps.check.outputs.ready == 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
       - name: Build Proteccion v2 APK
-        if: steps.check.outputs.ready == 'true'
         run: |
           gradle assembleDebug --no-daemon
           cp app/build/outputs/apk/debug/app-debug.apk Proteccion-v2-Android14.apk
 
       - name: Upload APK
-        if: steps.check.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: Proteccion-v2-Android14-APK

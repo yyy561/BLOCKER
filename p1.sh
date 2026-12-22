@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
+# PROTECCION_V2
 set -e
 
-mkdir -p app/src/main/java/com/proteccion/app
+rm -rf app/src/main/java/com/proteccion
+mkdir -p app/src/main/java/com/blocker/app
 mkdir -p app/src/main/res/drawable
 mkdir -p app/src/main/res/mipmap-anydpi-v26
 mkdir -p app/src/main/res/mipmap-anydpi-v33
@@ -26,7 +28,7 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "Proteccion"
+rootProject.name = "Blocker"
 include(":app")
 EOF
 
@@ -55,15 +57,15 @@ plugins {
 }
 
 android {
-    namespace = "com.proteccion.app"
+    namespace = "com.blocker.app"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.proteccion.app"
+        applicationId = "com.blocker.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "2.0.0"
     }
 
     buildTypes {
@@ -114,19 +116,22 @@ cat << 'EOF' > app/src/main/AndroidManifest.xml
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
 
     <application
-        android:name=".ProteccionApp"
+        android:name=".BlockerApp"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:localeConfig="@xml/locales_config"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.Proteccion"
+        android:theme="@style/Theme.Blocker"
         tools:targetApi="34">
 
         <activity
@@ -140,12 +145,17 @@ cat << 'EOF' > app/src/main/AndroidManifest.xml
         </activity>
 
         <activity
+            android:name=".AppBlockerActivity"
+            android:exported="false"
+            android:parentActivityName=".MainActivity" />
+
+        <activity
             android:name=".SettingsActivity"
             android:exported="false"
             android:parentActivityName=".MainActivity" />
 
         <service
-            android:name=".ProteccionVpnService"
+            android:name=".BlockerVpnService"
             android:exported="false"
             android:foregroundServiceType="specialUse"
             android:permission="android.permission.BIND_VPN_SERVICE">
@@ -154,11 +164,16 @@ cat << 'EOF' > app/src/main/AndroidManifest.xml
             </intent-filter>
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Local DNS filtering VPN for adult content protection" />
+                android:value="Local DNS filtering VPN for adult content blocking" />
         </service>
 
         <service
-            android:name=".ProteccionAccessibilityService"
+            android:name=".BlockerScreenGuardService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
+        <service
+            android:name=".BlockerAccessibilityService"
             android:exported="false"
             android:label="@string/accessibility_service_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
@@ -171,7 +186,7 @@ cat << 'EOF' > app/src/main/AndroidManifest.xml
         </service>
 
         <receiver
-            android:name=".ProteccionAdminReceiver"
+            android:name=".BlockerAdminReceiver"
             android:exported="true"
             android:label="@string/device_admin_label"
             android:permission="android.permission.BIND_DEVICE_ADMIN">
@@ -196,8 +211,8 @@ cat << 'EOF' > app/src/main/AndroidManifest.xml
 </manifest>
 EOF
 
-cat << 'EOF' > app/src/main/java/com/proteccion/app/ProteccionApp.kt
-package com.proteccion.app
+cat << 'EOF' > app/src/main/java/com/blocker/app/BlockerApp.kt
+package com.blocker.app
 
 import android.app.Application
 import android.app.NotificationChannel
@@ -206,15 +221,17 @@ import android.os.Build
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.os.LocaleListCompat
 
-class ProteccionApp : Application() {
+class BlockerApp : Application() {
 
     companion object {
-        const val CHANNEL_VPN_ID = "proteccion_vpn_channel"
+        const val CHANNEL_VPN_ID = "blocker_vpn_channel"
+        const val CHANNEL_GUARD_ID = "blocker_screen_guard_channel"
     }
 
     override fun onCreate() {
         super.onCreate()
         val prefs = PrefsManager(this)
+        prefs.ensureStreakInitialized()
         AppCompatDelegate.setApplicationLocales(
             LocaleListCompat.forLanguageTags(prefs.languageCode)
         )
@@ -224,7 +241,7 @@ class ProteccionApp : Application() {
     private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = getSystemService(NotificationManager::class.java)
-            val channel = NotificationChannel(
+            val vpnChannel = NotificationChannel(
                 CHANNEL_VPN_ID,
                 getString(R.string.notification_channel_name),
                 NotificationManager.IMPORTANCE_LOW
@@ -232,35 +249,53 @@ class ProteccionApp : Application() {
                 description = getString(R.string.notification_channel_desc)
                 setShowBadge(false)
             }
-            manager.createNotificationChannel(channel)
+            val guardChannel = NotificationChannel(
+                CHANNEL_GUARD_ID,
+                getString(R.string.guard_channel_name),
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = getString(R.string.guard_channel_desc)
+                setShowBadge(false)
+            }
+            manager.createNotificationChannel(vpnChannel)
+            manager.createNotificationChannel(guardChannel)
         }
     }
 }
 EOF
 
-cat << 'EOF' > app/src/main/java/com/proteccion/app/PrefsManager.kt
-package com.proteccion.app
+cat << 'EOF' > app/src/main/java/com/blocker/app/PrefsManager.kt
+package com.blocker.app
 
 import android.content.Context
 import android.content.SharedPreferences
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 class PrefsManager(context: Context) {
 
     private val prefs: SharedPreferences =
-        context.getSharedPreferences("proteccion_prefs", Context.MODE_PRIVATE)
+        context.getSharedPreferences("blocker_v2_prefs", Context.MODE_PRIVATE)
 
     var isVpnProtectionEnabled: Boolean
         get() = prefs.getBoolean("vpn_enabled", false)
         set(value) = prefs.edit().putBoolean("vpn_enabled", value).apply()
 
-    var isAutoBlurEnabled: Boolean
-        get() = prefs.getBoolean("auto_blur_enabled", true)
-        set(value) = prefs.edit().putBoolean("auto_blur_enabled", value).apply()
+    var isFemaleBlurEnabled: Boolean
+        get() = prefs.getBoolean("female_blur_enabled", true)
+        set(value) = prefs.edit().putBoolean("female_blur_enabled", value).apply()
 
-    var isXStrictEnabled: Boolean
-        get() = prefs.getBoolean("x_strict_enabled", true)
-        set(value) = prefs.edit().putBoolean("x_strict_enabled", value).apply()
+    var isNsfwBlurEnabled: Boolean
+        get() = prefs.getBoolean("nsfw_blur_enabled", true)
+        set(value) = prefs.edit().putBoolean("nsfw_blur_enabled", value).apply()
+
+    var isSolidBlackCover: Boolean
+        get() = prefs.getBoolean("solid_black_cover", true)
+        set(value) = prefs.edit().putBoolean("solid_black_cover", value).apply()
+
+    var isSearchGuardEnabled: Boolean
+        get() = prefs.getBoolean("search_guard_enabled", true)
+        set(value) = prefs.edit().putBoolean("search_guard_enabled", value).apply()
 
     var isAntiBypassDnsEnabled: Boolean
         get() = prefs.getBoolean("anti_bypass_dns", true)
@@ -270,6 +305,11 @@ class PrefsManager(context: Context) {
         get() = prefs.getBoolean("anti_tamper_enabled", true)
         set(value) = prefs.edit().putBoolean("anti_tamper_enabled", value).apply()
 
+    var isStrictLockMode: Boolean
+        get() = prefs.getBoolean("strict_lock_mode", false)
+        set(value) = prefs.edit().putBoolean("strict_lock_mode", value).apply()
+
+    // 0 = Normal, 1 = High (Default), 2 = Maximum
     var blurSensitivity: Int
         get() = prefs.getInt("blur_sensitivity", 1)
         set(value) = prefs.edit().putInt("blur_sensitivity", value).apply()
@@ -290,9 +330,21 @@ class PrefsManager(context: Context) {
         get() = prefs.getLong("blurred_count", 0L)
         set(value) = prefs.edit().putLong("blurred_count", value).apply()
 
+    var blockedSearchesCount: Long
+        get() = prefs.getLong("blocked_searches_count", 0L)
+        set(value) = prefs.edit().putLong("blocked_searches_count", value).apply()
+
+    var streakStartMillis: Long
+        get() = prefs.getLong("streak_start_millis", 0L)
+        set(value) = prefs.edit().putLong("streak_start_millis", value).apply()
+
     var customBlockedDomains: Set<String>
         get() = prefs.getStringSet("custom_blocked_domains", emptySet()) ?: emptySet()
         set(value) = prefs.edit().putStringSet("custom_blocked_domains", value).apply()
+
+    var lockedAppPackages: Set<String>
+        get() = prefs.getStringSet("locked_app_packages", emptySet()) ?: emptySet()
+        set(value) = prefs.edit().putStringSet("locked_app_packages", value).apply()
 
     var pinHash: String?
         get() = prefs.getString("pin_hash", null)
@@ -301,6 +353,22 @@ class PrefsManager(context: Context) {
     var tempUnlockUntilMillis: Long
         get() = prefs.getLong("temp_unlock_until", 0L)
         set(value) = prefs.edit().putLong("temp_unlock_until", value).apply()
+
+    fun ensureStreakInitialized() {
+        if (streakStartMillis == 0L) {
+            streakStartMillis = System.currentTimeMillis()
+        }
+    }
+
+    fun getCleanDays(): Long {
+        ensureStreakInitialized()
+        val diff = System.currentTimeMillis() - streakStartMillis
+        return TimeUnit.MILLISECONDS.toDays(diff).coerceAtLeast(0L)
+    }
+
+    fun resetStreak() {
+        streakStartMillis = System.currentTimeMillis()
+    }
 
     fun hasPin(): Boolean = !pinHash.isNullOrBlank()
 
@@ -313,21 +381,15 @@ class PrefsManager(context: Context) {
         return stored == sha256(rawPin)
     }
 
-    fun grantTemporarySettingsUnlock(durationMs: Long = 120_000L) {
+    fun grantTemporaryUnlock(durationMs: Long = 90_000L) {
         tempUnlockUntilMillis = System.currentTimeMillis() + durationMs
     }
 
-    fun isTemporarilyUnlocked(): Boolean {
-        return System.currentTimeMillis() < tempUnlockUntilMillis
-    }
+    fun isTemporarilyUnlocked(): Boolean = System.currentTimeMillis() < tempUnlockUntilMillis
 
-    fun incrementBlocked() {
-        blockedCount += 1
-    }
-
-    fun incrementBlurred(delta: Int = 1) {
-        blurredCount += delta
-    }
+    fun incrementBlocked() { blockedCount += 1 }
+    fun incrementBlurred(delta: Int = 1) { blurredCount += delta }
+    fun incrementBlockedSearch() { blockedSearchesCount += 1 }
 
     private fun sha256(input: String): String {
         val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
@@ -336,8 +398,8 @@ class PrefsManager(context: Context) {
 }
 EOF
 
-cat << 'EOF' > app/src/main/java/com/proteccion/app/BlocklistManager.kt
-package com.proteccion.app
+cat << 'EOF' > app/src/main/java/com/blocker/app/BlocklistManager.kt
+package com.blocker.app
 
 import android.content.Context
 import java.util.Locale
@@ -355,13 +417,15 @@ class BlocklistManager(context: Context) {
         "nhentai.net", "hanime.tv", "hentaihaven.xxx", "e-hentai.org",
         "beeg.com", "sunporno.com", "tnaflix.com", "hqporner.com",
         "porn.com", "sex.com", "xxx.com", "xnxx.tv", "xhamster.desi",
-        "youjizz.com", "drtuber.com", "porntrex.com", "motherless.com"
+        "youjizz.com", "drtuber.com", "porntrex.com", "motherless.com",
+        "efukt.com", "pornhd.com", "xxnx.com", "ixxx.com", "ok.xxx"
     )
 
     private val adultDomainKeywords = listOf(
         "porn", "xvideos", "xnxx", "xhamster", "redtube", "youporn",
         "hentai", "rule34", "chaturbate", "stripchat", "camgirl",
-        "erotic", "nsfw", "xxx", "sexvideo", "adultvideo", "brazzers"
+        "erotic", "nsfw", "xxx", "sexvideo", "adultvideo", "brazzers",
+        "onlyfans", "fap", "nude", "milf", "shemale", "jav"
     )
 
     private val dohBypassDomains = setOf(
@@ -373,11 +437,15 @@ class BlocklistManager(context: Context) {
         "dns.nextdns.io", "doh.dns.apple.com"
     )
 
-    val sensitiveTextKeywords = listOf(
-        "18+", "nsfw", "onlyfans", "porn", "nude", "nudes", "xxx",
-        "explicit content", "sensitive content", "adult content",
-        "age-restricted", "potentially sensitive",
-        "محتوى حساس", "إباحي", "للكبار فقط", "+18", "سكس", "نيك", "عاري"
+    val explicitSearchKeywords = listOf(
+        "porn", "pornhub", "xvideos", "xnxx", "xhamster", "hentai", "nsfw",
+        "onlyfans", "nude", "nudes", "naked", "xxx", "boobs", "pussy", "dick",
+        "blowjob", "anal", "milf", "threesome", "sex video", "hot girls",
+        "stripchat", "chaturbate", "rule34", "erotic", "18+", "+18",
+        "potentially sensitive", "sensitive content",
+        "سكس", "افلام سكس", "سكس عربي", "بورن", "بورنو", "إباحي", "اباحية",
+        "افلام اباحية", "مقاطع سكس", "نيك", "طيز", "كس", "بزاز", "شرموطة",
+        "قحبة", "عاري", "عارية", "ملط", "للكبار فقط", "محتوى حساس", "دياثة", "محارم"
     )
 
     fun isDomainBlocked(rawDomain: String): Boolean {
@@ -398,6 +466,12 @@ class BlocklistManager(context: Context) {
         return false
     }
 
+    fun containsExplicitKeyword(text: String): Boolean {
+        val clean = text.trim().lowercase(Locale.getDefault())
+        if (clean.length < 2) return false
+        return explicitSearchKeywords.any { clean.contains(it) }
+    }
+
     private fun matchesDomainSet(domain: String, set: Set<String>): Boolean {
         if (set.contains(domain)) return true
         for (entry in set) {
@@ -408,8 +482,8 @@ class BlocklistManager(context: Context) {
 }
 EOF
 
-cat << 'EOF' > app/src/main/java/com/proteccion/app/ProteccionVpnService.kt
-package com.proteccion.app
+cat << 'EOF' > app/src/main/java/com/blocker/app/BlockerVpnService.kt
+package com.blocker.app
 
 import android.app.Notification
 import android.app.PendingIntent
@@ -428,11 +502,11 @@ import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-class ProteccionVpnService : VpnService() {
+class BlockerVpnService : VpnService() {
 
     companion object {
-        const val ACTION_START = "com.proteccion.app.VPN_START"
-        const val ACTION_STOP = "com.proteccion.app.VPN_STOP"
+        const val ACTION_START = "com.blocker.app.VPN_START"
+        const val ACTION_STOP = "com.blocker.app.VPN_STOP"
         private const val NOTIFICATION_ID = 1001
         private const val VPN_ADDRESS = "10.10.10.2"
         private const val VPN_DNS = "10.10.10.1"
@@ -483,7 +557,7 @@ class ProteccionVpnService : VpnService() {
         }
 
         val builder = Builder()
-            .setSession("Proteccion DNS Shield")
+            .setSession("Blocker Local DNS Shield")
             .addAddress(VPN_ADDRESS, 32)
             .addDnsServer(VPN_DNS)
             .addRoute(VPN_DNS, 32)
@@ -688,7 +762,7 @@ class ProteccionVpnService : VpnService() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE
         )
-        return NotificationCompat.Builder(this, ProteccionApp.CHANNEL_VPN_ID)
+        return NotificationCompat.Builder(this, BlockerApp.CHANNEL_VPN_ID)
             .setContentTitle(getString(R.string.vpn_notif_title))
             .setContentText(getString(R.string.vpn_notif_desc))
             .setSmallIcon(R.drawable.ic_shield_mono)

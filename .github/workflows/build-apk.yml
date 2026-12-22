@@ -1,5 +1,4 @@
-
-name: Build Proteccion APK
+name: Build Proteccion v2 APK
 
 on:
   push:
@@ -12,44 +11,55 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check v2 scripts ready
+        id: check
+        run: |
+          if grep -q "PROTECCION_V2" p1.sh 2>/dev/null && grep -q "PROTECCION_V2" p2.sh 2>/dev/null && grep -q "PROTECCION_V2" p3.sh 2>/dev/null; then
+            echo "ready=true" >> $GITHUB_OUTPUT
+          else
+            echo "ready=false" >> $GITHUB_OUTPUT
+          fi
+
       - name: Prepare project files
-        if: hashFiles('p1.sh') != '' && hashFiles('p2.sh') != '' && hashFiles('p3.sh') != ''
+        if: steps.check.outputs.ready == 'true'
         run: |
           bash p1.sh
           bash p2.sh
           bash p3.sh
 
       - name: Setup JDK 17
-        if: hashFiles('p1.sh') != '' && hashFiles('p2.sh') != '' && hashFiles('p3.sh') != ''
+        if: steps.check.outputs.ready == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Download AI NSFW Model
-        if: hashFiles('p1.sh') != '' && hashFiles('p2.sh') != '' && hashFiles('p3.sh') != ''
+      - name: Download AI Models (NSFW + Female Detector)
+        if: steps.check.outputs.ready == 'true'
         run: |
           mkdir -p app/src/main/assets
           curl -fL "https://github.com/GantMan/nsfw_model/releases/download/1.1.0/nsfw_mobilenet_v2_140_224.zip" -o /tmp/nsfw.zip
           unzip -o /tmp/nsfw.zip -d /tmp/nsfw_ex
           find /tmp/nsfw_ex -name "*.tflite" -exec cp {} app/src/main/assets/nsfw_model.tflite \;
           test -s app/src/main/assets/nsfw_model.tflite
+          curl -fL "https://files.seeedstudio.com/sscma/model_zoo/detection/gender/gender_detection_float32.tflite" -o app/src/main/assets/gender_detection.tflite
+          test -s app/src/main/assets/gender_detection.tflite
 
       - name: Setup Gradle 8.9
-        if: hashFiles('p1.sh') != '' && hashFiles('p2.sh') != '' && hashFiles('p3.sh') != ''
+        if: steps.check.outputs.ready == 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Build Debug APK
-        if: hashFiles('p1.sh') != '' && hashFiles('p2.sh') != '' && hashFiles('p3.sh') != ''
+      - name: Build Proteccion v2 APK
+        if: steps.check.outputs.ready == 'true'
         run: |
           gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk Proteccion-Android14.apk
+          cp app/build/outputs/apk/debug/app-debug.apk Proteccion-v2-Android14.apk
 
       - name: Upload APK
-        if: hashFiles('p1.sh') != '' && hashFiles('p2.sh') != '' && hashFiles('p3.sh') != ''
+        if: steps.check.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: Proteccion-Android14-APK
-          path: Proteccion-Android14.apk
+          name: Proteccion-v2-Android14-APK
+          path: Proteccion-v2-Android14.apk

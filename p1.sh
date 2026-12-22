@@ -65,8 +65,8 @@ android {
         applicationId = "com.blocker.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "3.0.0"
+        versionCode = 4
+        versionName = "4.0.0"
     }
 
     buildTypes {
@@ -234,10 +234,12 @@ EOF
 cat << 'EOF' > app/src/main/java/com/blocker/app/BlockerApp.kt
 package com.blocker.app
 
+import android.app.Activity
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
+import android.os.Bundle
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.os.LocaleListCompat
 
@@ -246,7 +248,13 @@ class BlockerApp : Application() {
     companion object {
         const val CHANNEL_VPN_ID = "blocker_vpn_channel"
         const val CHANNEL_GUARD_ID = "blocker_screen_guard_channel"
+
+        @Volatile
+        var isOwnAppForeground: Boolean = false
+            private set
     }
+
+    private var resumedActivities = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -256,6 +264,22 @@ class BlockerApp : Application() {
             LocaleListCompat.forLanguageTags(prefs.languageCode)
         )
         createNotificationChannels()
+
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityCreated(a: Activity, b: Bundle?) {}
+            override fun onActivityStarted(a: Activity) {}
+            override fun onActivityResumed(a: Activity) {
+                resumedActivities++
+                isOwnAppForeground = resumedActivities > 0
+            }
+            override fun onActivityPaused(a: Activity) {
+                resumedActivities = (resumedActivities - 1).coerceAtLeast(0)
+                isOwnAppForeground = resumedActivities > 0
+            }
+            override fun onActivityStopped(a: Activity) {}
+            override fun onActivitySaveInstanceState(a: Activity, outState: Bundle) {}
+            override fun onActivityDestroyed(a: Activity) {}
+        })
     }
 
     private fun createNotificationChannels() {
@@ -310,8 +334,15 @@ class PrefsManager(context: Context) {
         set(value) = prefs.edit().putBoolean("nsfw_blur_enabled", value).apply()
 
     var isSolidBlackCover: Boolean
-        get() = prefs.getBoolean("solid_black_cover", true)
-        set(value) = prefs.edit().putBoolean("solid_black_cover", value).apply()
+        get() = blurStyle == 0
+        set(value) {
+            blurStyle = if (value) 0 else 1
+        }
+
+    // 0 = Solid Black 100%, 1 = Heavy Obsidian Blur, 2 = Dark Mosaic Grid, 3 = Opal Shield Card
+    var blurStyle: Int
+        get() = prefs.getInt("blur_style", 0)
+        set(value) = prefs.edit().putInt("blur_style", value.coerceIn(0, 3)).apply()
 
     var isSearchGuardEnabled: Boolean
         get() = prefs.getBoolean("search_guard_enabled", true)
@@ -382,7 +413,6 @@ class PrefsManager(context: Context) {
         get() = prefs.getString("pin_hash", null)
         set(value) = prefs.edit().putString("pin_hash", value).apply()
 
-    // Global Phone Limits (0 = unlimited)
     var phoneDailyLimitMin: Int
         get() = prefs.getInt("phone_limit_daily_min", 0)
         set(value) = prefs.edit().putInt("phone_limit_daily_min", value.coerceAtLeast(0)).apply()
@@ -395,7 +425,6 @@ class PrefsManager(context: Context) {
         get() = prefs.getInt("phone_limit_monthly_min", 0)
         set(value) = prefs.edit().putInt("phone_limit_monthly_min", value.coerceAtLeast(0)).apply()
 
-    // Per-App Limits (minutes, 0 = unlimited)
     fun setAppLimits(pkg: String, dailyMin: Int, weeklyMin: Int, monthlyMin: Int) {
         prefs.edit()
             .putInt("limit_d_$pkg", dailyMin.coerceAtLeast(0))
@@ -412,7 +441,6 @@ class PrefsManager(context: Context) {
         getAppDailyLimit(pkg) > 0 || getAppWeeklyLimit(pkg) > 0 || getAppMonthlyLimit(pkg) > 0 ||
             phoneDailyLimitMin > 0 || phoneWeeklyLimitMin > 0 || phoneMonthlyLimitMin > 0
 
-    // Per-App Custom Passwords (falls back to master PIN if not set)
     fun setAppCustomPin(pkg: String, rawPin: String?) {
         val key = "app_pin_$pkg"
         if (rawPin.isNullOrBlank()) {
@@ -459,7 +487,6 @@ class PrefsManager(context: Context) {
         return stored == sha256(rawPin)
     }
 
-    // Separate unlocks so opening a locked app NEVER unlocks Blocker Settings
     fun grantAdminUnlock(durationMs: Long = 90_000L) {
         prefs.edit().putLong("admin_unlock_until", System.currentTimeMillis() + durationMs).apply()
     }

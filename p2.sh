@@ -1,8 +1,182 @@
 #!/usr/bin/env bash
+# PROTECCION_V2
 set -e
 
-cat << 'EOF' > app/src/main/java/com/proteccion/app/NsfwClassifier.kt
-package com.proteccion.app
+cat << 'EOF' > app/src/main/java/com/blocker/app/FemaleDetector.kt
+package com.blocker.app
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Rect
+import org.tensorflow.lite.Interpreter
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.channels.FileChannel
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.min
+
+class FemaleDetector(context: Context) {
+
+    data class Detection(val rect: Rect, val score: Float)
+
+    private var interpreter: Interpreter? = null
+    private var inputSize = 192
+    private var numAnchors = 2268
+    private var numCols = 7
+
+    val isModelLoaded: Boolean
+        get() = interpreter != null
+
+    init {
+        try {
+            val afd = context.assets.openFd("gender_detection.tflite")
+            FileInputStream(afd.fileDescriptor).use { fis ->
+                val channel = fis.channel
+                val mapped = channel.map(
+                    FileChannel.MapMode.READ_ONLY,
+                    afd.startOffset,
+                    afd.declaredLength
+                )
+                val options = Interpreter.Options().apply { setNumThreads(4) }
+                val interp = Interpreter(mapped, options)
+                val inShape = interp.getInputTensor(0).shape()
+                if (inShape.size >= 3) inputSize = inShape[1]
+                val outShape = interp.getOutputTensor(0).shape()
+                if (outShape.size >= 3) {
+                    numAnchors = outShape[1]
+                    numCols = outShape[2]
+                }
+                interpreter = interp
+            }
+            afd.close()
+        } catch (_: Exception) {
+            interpreter = null
+        }
+    }
+
+    @Synchronized
+    fun detectFemales(
+        frame: Bitmap,
+        screenWidth: Int,
+        screenHeight: Int,
+        sensitivity: Int
+    ): List<Rect> {
+        val interp = interpreter ?: return emptyList()
+        val scaled = Bitmap.createScaledBitmap(frame, inputSize, inputSize, true)
+        val buffer = ByteBuffer.allocateDirect(4 * inputSize * inputSize * 3).apply {
+            order(ByteOrder.nativeOrder())
+        }
+        val pixels = IntArray(inputSize * inputSize)
+        scaled.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
+        for (pixel in pixels) {
+            buffer.putFloat(((pixel shr 16) and 0xFF) / 255.0f)
+            buffer.putFloat(((pixel shr 8) and 0xFF) / 255.0f)
+            buffer.putFloat((pixel and 0xFF) / 255.0f)
+        }
+        if (scaled != frame) scaled.recycle()
+
+        val output = Array(1) { Array(numAnchors) { FloatArray(numCols) } }
+        interp.run(buffer, output)
+        val rows = output[0]
+
+        val confThreshold = when (sensitivity) {
+            0 -> 0.48f
+            2 -> 0.28f
+            else -> 0.36f
+        }
+
+        // Check coordinate scale (normalized 0..1 vs pixel 0..inputSize)
+        var maxCoord = 0f
+        for (i in 0 until min(numAnchors, 120)) {
+            maxCoord = max(maxCoord, rows[i][0])
+            maxCoord = max(maxCoord, rows[i][1])
+        }
+        val isNormalized = maxCoord <= 1.5f
+
+        val candidates = ArrayList<Detection>()
+        for (i in 0 until numAnchors) {
+            val row = rows[i]
+            val rawObj = row[4]
+            val obj = if (rawObj < 0f || rawObj > 1f) sigmoid(rawObj) else rawObj
+            if (obj < 0.20f) continue
+
+            val rawMale = row[5]
+            val rawFemale = row[6]
+            val maleProb = if (rawMale < 0f || rawMale > 1f) sigmoid(rawMale) else rawMale
+            val femaleProb = if (rawFemale < 0f || rawFemale > 1f) sigmoid(rawFemale) else rawFemale
+
+            val femaleScore = obj * femaleProb
+            val maleScore = obj * maleProb
+            if (femaleScore >= confThreshold && femaleScore >= maleScore * 0.92f) {
+                val scaleX = if (isNormalized) screenWidth.toFloat() else screenWidth.toFloat() / inputSize
+                val scaleY = if (isNormalized) screenHeight.toFloat() else screenHeight.toFloat() / inputSize
+
+                val cx = row[0] * scaleX
+                val cy = row[1] * scaleY
+                val w = row[2] * scaleX
+                val h = row[3] * scaleY
+
+                if (w < 40f || h < 40f) continue
+
+                val left = (cx - w * 0.58f).toInt().coerceIn(0, screenWidth - 1)
+                val right = (cx + w * 0.58f).toInt().coerceIn(left + 1, screenWidth)
+                val top = (cy - h * 0.55f).toInt().coerceIn(0, screenHeight - 1)
+                val bottom = (cy + h * 0.72f).toInt().coerceIn(top + 1, screenHeight)
+
+                candidates.add(Detection(Rect(left, top, right, bottom), femaleScore))
+            }
+        }
+
+        return applyNms(candidates, 0.45f).map { it.rect }
+    }
+
+    private fun applyNms(boxes: List<Detection>, iouThreshold: Float): List<Detection> {
+        if (boxes.isEmpty()) return emptyList()
+        val sorted = boxes.sortedByDescending { it.score }
+        val kept = ArrayList<Detection>()
+        val suppressed = BooleanArray(sorted.size)
+
+        for (i in sorted.indices) {
+            if (suppressed[i]) continue
+            val a = sorted[i]
+            kept.add(a)
+            for (j in i + 1 until sorted.size) {
+                if (!suppressed[j] && iou(a.rect, sorted[j].rect) > iouThreshold) {
+                    suppressed[j] = true
+                }
+            }
+        }
+        return kept
+    }
+
+    private fun iou(a: Rect, b: Rect): Float {
+        val interLeft = max(a.left, b.left)
+        val interTop = max(a.top, b.top)
+        val interRight = min(a.right, b.right)
+        val interBottom = min(a.bottom, b.bottom)
+        if (interRight <= interLeft || interBottom <= interTop) return 0f
+        val interArea = (interRight - interLeft).toFloat() * (interBottom - interTop).toFloat()
+        val areaA = a.width().toFloat() * a.height().toFloat()
+        val areaB = b.width().toFloat() * b.height().toFloat()
+        return interArea / (areaA + areaB - interArea + 1e-6f)
+    }
+
+    private fun sigmoid(x: Float): Float = (1.0f / (1.0f + exp(-x)))
+
+    fun close() {
+        try {
+            interpreter?.close()
+        } catch (_: Exception) {
+        }
+        interpreter = null
+    }
+}
+EOF
+
+cat << 'EOF' > app/src/main/java/com/blocker/app/NsfwClassifier.kt
+package com.blocker.app
 
 import android.content.Context
 import android.graphics.Bitmap
@@ -14,17 +188,9 @@ import java.nio.channels.FileChannel
 
 class NsfwClassifier(context: Context) {
 
-    data class Result(
-        val drawings: Float,
-        val hentai: Float,
-        val neutral: Float,
-        val porn: Float,
-        val sexy: Float,
-        val shouldBlur: Boolean
-    )
-
     private var interpreter: Interpreter? = null
     private var inputSize = 224
+
     val isModelLoaded: Boolean
         get() = interpreter != null
 
@@ -51,13 +217,12 @@ class NsfwClassifier(context: Context) {
     }
 
     @Synchronized
-    fun classify(bitmap: Bitmap, sensitivity: Int): Result? {
-        val interp = interpreter ?: return null
+    fun isExplicit(bitmap: Bitmap, sensitivity: Int): Boolean {
+        val interp = interpreter ?: return false
         val scaled = Bitmap.createScaledBitmap(bitmap, inputSize, inputSize, true)
         val buffer = ByteBuffer.allocateDirect(4 * inputSize * inputSize * 3).apply {
             order(ByteOrder.nativeOrder())
         }
-
         val pixels = IntArray(inputSize * inputSize)
         scaled.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
         for (pixel in pixels) {
@@ -78,19 +243,13 @@ class NsfwClassifier(context: Context) {
         val sexy = scores[4]
 
         val (pornThresh, hentaiThresh, sexyThresh) = when (sensitivity) {
-            0 -> Triple(0.65f, 0.65f, 0.80f)
-            2 -> Triple(0.35f, 0.35f, 0.45f)
-            else -> Triple(0.50f, 0.50f, 0.65f)
+            0 -> Triple(0.55f, 0.55f, 0.70f)
+            2 -> Triple(0.28f, 0.28f, 0.38f)
+            else -> Triple(0.42f, 0.42f, 0.52f)
         }
 
-        val safeDominant = (neutral + drawings) > 0.65f && porn < 0.30f && hentai < 0.30f
-        val unsafe = !safeDominant && (
-            porn >= pornThresh ||
-            hentai >= hentaiThresh ||
-            sexy >= sexyThresh
-        )
-
-        return Result(drawings, hentai, neutral, porn, sexy, unsafe)
+        val safeDominant = (neutral + drawings) > 0.70f && porn < 0.25f && hentai < 0.25f
+        return !safeDominant && (porn >= pornThresh || hentai >= hentaiThresh || sexy >= sexyThresh)
     }
 
     fun close() {
@@ -103,348 +262,568 @@ class NsfwClassifier(context: Context) {
 }
 EOF
 
-cat << 'EOF' > app/src/main/java/com/proteccion/app/OverlayBlurManager.kt
-package com.proteccion.app
+cat << 'EOF' > app/src/main/java/com/blocker/app/OverlayBlurManager.kt
+package com.blocker.app
 
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
-import android.graphics.RenderEffect
-import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
-import android.widget.TextView
 
-class OverlayBlurManager(private val context: Context) {
+class OverlayBlurManager(
+    private val context: Context,
+    private val preferAppOverlay: Boolean
+) {
 
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-    private val activeOverlays = mutableListOf<View>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val pool = mutableListOf<View>()
+    private var activeCount = 0
+    private var blackoutView: View? = null
 
-    fun showBlurOverlays(rects: List<Rect>) {
-        clearOverlays()
-        if (rects.isEmpty()) return
+    fun showSolidOverlays(rects: List<Rect>, solidBlack: Boolean) {
+        val filtered = rects.filter { it.width() >= 60 && it.height() >= 60 }.take(12)
+        val overlayType = resolveOverlayType() ?: return
 
-        for (rect in rects) {
-            if (rect.width() < 80 || rect.height() < 80) continue
-            val view = createBlurCardView()
+        // Reuse existing pooled views via updateViewLayout to avoid flicker on video playback
+        for (i in filtered.indices) {
+            val rect = filtered[i]
             val params = WindowManager.LayoutParams(
                 rect.width(),
                 rect.height(),
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                overlayType,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.OPAQUE
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
                 x = rect.left
                 y = rect.top
             }
 
+            if (i < activeCount) {
+                val view = pool[i]
+                applyCoverStyle(view, solidBlack)
+                try {
+                    windowManager.updateViewLayout(view, params)
+                } catch (_: Exception) {
+                }
+            } else {
+                val view = createCoverView(solidBlack)
+                try {
+                    windowManager.addView(view, params)
+                    pool.add(view)
+                    activeCount++
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        while (activeCount > filtered.size) {
+            val lastIdx = activeCount - 1
+            val v = pool.removeAt(lastIdx)
             try {
-                windowManager.addView(view, params)
-                activeOverlays.add(view)
+                windowManager.removeViewImmediate(v)
             } catch (_: Exception) {
             }
+            activeCount--
         }
     }
 
     fun clearOverlays() {
-        if (activeOverlays.isEmpty()) return
-        for (view in activeOverlays) {
+        for (v in pool) {
             try {
-                windowManager.removeViewImmediate(view)
+                windowManager.removeViewImmediate(v)
             } catch (_: Exception) {
             }
         }
-        activeOverlays.clear()
+        pool.clear()
+        activeCount = 0
     }
 
-    private fun createBlurCardView(): View {
-        val container = FrameLayout(context)
-        val bg = GradientDrawable().apply {
-            setColor(Color.argb(242, 11, 18, 34))
-            cornerRadius = 32f
-            setStroke(2, Color.argb(140, 56, 189, 248))
-        }
-        container.background = bg
+    fun showBlackoutFlash(durationMs: Long = 1300L) {
+        val overlayType = resolveOverlayType() ?: return
+        removeBlackout()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            try {
-                container.setRenderEffect(
-                    RenderEffect.createBlurEffect(22f, 22f, Shader.TileMode.CLAMP)
-                )
-            } catch (_: Exception) {
+        val view = FrameLayout(context).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.OPAQUE
+        )
+        try {
+            windowManager.addView(view, params)
+            blackoutView = view
+            mainHandler.postDelayed({ removeBlackout() }, durationMs)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun removeBlackout() {
+        val v = blackoutView ?: return
+        try {
+            windowManager.removeViewImmediate(v)
+        } catch (_: Exception) {
+        }
+        blackoutView = null
+    }
+
+    private fun resolveOverlayType(): Int? {
+        if (preferAppOverlay) {
+            return if (Settings.canDrawOverlays(context)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WindowManager.LayoutParams.TYPE_PHONE
+                }
+            } else {
+                null
             }
         }
+        return WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+    }
 
-        val pillBg = GradientDrawable().apply {
-            setColor(Color.argb(220, 15, 23, 42))
-            cornerRadius = 40f
-            setStroke(2, Color.argb(180, 16, 185, 129))
-        }
+    private fun createCoverView(solidBlack: Boolean): View {
+        val view = FrameLayout(context)
+        applyCoverStyle(view, solidBlack)
+        return view
+    }
 
-        val label = TextView(context).apply {
-            text = context.getString(R.string.blur_overlay_badge)
-            setTextColor(Color.parseColor("#F8FAFC"))
-            textSize = 12f
-            background = pillBg
-            gravity = Gravity.CENTER
-            setPadding(28, 12, 28, 12)
+    private fun applyCoverStyle(view: View, solidBlack: Boolean) {
+        if (solidBlack) {
+            view.setBackgroundColor(Color.BLACK)
+        } else {
+            view.background = GradientDrawable().apply {
+                setColor(Color.argb(252, 7, 11, 20))
+                cornerRadius = 18f
+                setStroke(2, Color.argb(180, 16, 185, 129))
+            }
         }
-        val lp = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.CENTER
-        )
-        container.addView(label, lp)
-        return container
     }
 }
 EOF
 
-cat << 'EOF' > app/src/main/java/com/proteccion/app/ProteccionAccessibilityService.kt
-package com.proteccion.app
+cat << 'EOF' > app/src/main/java/com/blocker/app/BlockerScreenGuardService.kt
+package com.blocker.app
 
-import android.accessibilityservice.AccessibilityService
+import android.app.Activity
+import android.app.Notification
+import android.app.PendingIntent
+import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
-import android.view.Display
-import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityNodeInfo
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.content.IntentCompat
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-class ProteccionAccessibilityService : AccessibilityService() {
+class BlockerScreenGuardService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.blocker.app.GUARD_START"
+        const val ACTION_STOP = "com.blocker.app.GUARD_STOP"
+        const val EXTRA_RESULT_CODE = "result_code"
+        const val EXTRA_RESULT_DATA = "result_data"
+        private const val NOTIFICATION_ID = 2002
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+    }
+
+    private lateinit var prefs: PrefsManager
+    private lateinit var femaleDetector: FemaleDetector
+    private lateinit var nsfwClassifier: NsfwClassifier
+    private lateinit var overlayManager: OverlayBlurManager
+    private lateinit var powerManager: PowerManager
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor()
+    private val running = AtomicBoolean(false)
+    private var captureWidth = 360
+    private var captureHeight = 800
+    private var screenWidth = 720
+    private var screenHeight = 1600
+
+    override fun onCreate() {
+        super.onCreate()
+        prefs = PrefsManager(this)
+        femaleDetector = FemaleDetector(this)
+        nsfwClassifier = NsfwClassifier(this)
+        overlayManager = OverlayBlurManager(this, preferAppOverlay = true)
+        powerManager = getSystemService(PowerManager::class.java)
+
+        val dm = resources.displayMetrics
+        screenWidth = dm.widthPixels
+        screenHeight = dm.heightPixels
+        captureWidth = (screenWidth / 2).coerceAtLeast(320)
+        captureHeight = (screenHeight / 2).coerceAtLeast(480)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopGuard()
+            return START_NOT_STICKY
+        }
+
+        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+            ?: Activity.RESULT_CANCELED
+        val resultData = intent?.let {
+            IntentCompat.getParcelableExtra(it, EXTRA_RESULT_DATA, Intent::class.java)
+        }
+
+        if (resultCode != Activity.RESULT_OK || resultData == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        startGuard(resultCode, resultData)
+        return START_STICKY
+    }
+
+    private fun startGuard(resultCode: Int, data: Intent) {
+        if (running.getAndSet(true)) return
+
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        val projection = mpm.getMediaProjection(resultCode, data)
+        if (projection == null) {
+            stopGuard()
+            return
+        }
+
+        projection.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                stopGuard()
+            }
+        }, mainHandler)
+
+        mediaProjection = projection
+        imageReader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2)
+        virtualDisplay = projection.createVirtualDisplay(
+            "BlockerLiveGuard",
+            captureWidth,
+            captureHeight,
+            resources.displayMetrics.densityDpi / 2,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader!!.surface,
+            null,
+            mainHandler
+        )
+
+        isRunning = true
+        worker.execute { scanLoop() }
+    }
+
+    private fun scanLoop() {
+        while (running.get()) {
+            try {
+                if (!powerManager.isInteractive ||
+                    BlockerAccessibilityService.currentForegroundPackage == packageName ||
+                    (!prefs.isFemaleBlurEnabled && !prefs.isNsfwBlurEnabled)
+                ) {
+                    mainHandler.post { overlayManager.clearOverlays() }
+                    Thread.sleep(300)
+                    continue
+                }
+
+                val frame = grabFrame()
+                if (frame != null) {
+                    val sensitivity = prefs.blurSensitivity
+                    val solidBlack = prefs.isSolidBlackCover
+                    val rects = ArrayList<Rect>()
+
+                    if (prefs.isFemaleBlurEnabled && femaleDetector.isModelLoaded) {
+                        rects.addAll(
+                            femaleDetector.detectFemales(frame, screenWidth, screenHeight, sensitivity)
+                        )
+                    }
+
+                    if (prefs.isNsfwBlurEnabled && nsfwClassifier.isModelLoaded) {
+                        if (nsfwClassifier.isExplicit(frame, sensitivity)) {
+                            rects.add(
+                                Rect(
+                                    0,
+                                    (screenHeight * 0.08f).toInt(),
+                                    screenWidth,
+                                    (screenHeight * 0.92f).toInt()
+                                )
+                            )
+                        }
+                    }
+
+                    frame.recycle()
+
+                    if (rects.isNotEmpty()) {
+                        prefs.incrementBlurred(rects.size)
+                    }
+                    mainHandler.post {
+                        if (running.get()) {
+                            overlayManager.showSolidOverlays(rects, solidBlack)
+                        }
+                    }
+                }
+                Thread.sleep(110)
+            } catch (_: InterruptedException) {
+                break
+            } catch (_: Exception) {
+                try {
+                    Thread.sleep(200)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun grabFrame(): Bitmap? {
+        val reader = imageReader ?: return null
+        val image = reader.acquireLatestImage() ?: return null
+        return try {
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+            val rowPadding = rowStride - pixelStride * captureWidth
+            val paddedBmp = Bitmap.createBitmap(
+                captureWidth + rowPadding / pixelStride,
+                captureHeight,
+                Bitmap.Config.ARGB_8888
+            )
+            paddedBmp.copyPixelsFromBuffer(buffer)
+            if (rowPadding == 0) {
+                paddedBmp
+            } else {
+                Bitmap.createBitmap(paddedBmp, 0, 0, captureWidth, captureHeight).also {
+                    paddedBmp.recycle()
+                }
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            image.close()
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, BlockerApp.CHANNEL_GUARD_ID)
+            .setContentTitle(getString(R.string.guard_notif_title))
+            .setContentText(getString(R.string.guard_notif_desc))
+            .setSmallIcon(R.drawable.ic_shield_mono)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun stopGuard() {
+        if (!running.getAndSet(false) && !isRunning) {
+            stopSelf()
+            return
+        }
+        isRunning = false
+        mainHandler.post { overlayManager.clearOverlays() }
+        try {
+            virtualDisplay?.release()
+            imageReader?.close()
+            mediaProjection?.stop()
+        } catch (_: Exception) {
+        }
+        virtualDisplay = null
+        imageReader = null
+        mediaProjection = null
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        running.set(false)
+        isRunning = false
+        mainHandler.post { overlayManager.clearOverlays() }
+        femaleDetector.close()
+        nsfwClassifier.close()
+        worker.shutdownNow()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}
+EOF
+
+cat << 'EOF' > app/src/main/java/com/blocker/app/BlockerAccessibilityService.kt
+package com.blocker.app
+
+import android.accessibilityservice.AccessibilityService
+import android.content.Intent
+import android.os.Handler
+import android.os.Looper
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Toast
+
+class BlockerAccessibilityService : AccessibilityService() {
 
     companion object {
         @Volatile
         var isServiceRunning: Boolean = false
             private set
 
-        private val IGNORED_PACKAGES = setOf(
-            "com.proteccion.app",
-            "com.android.systemui"
-        )
+        @Volatile
+        var currentForegroundPackage: String = ""
+            private set
 
-        private val X_PACKAGES = setOf(
+        private val SEARCH_GUARD_PACKAGES = setOf(
             "com.twitter.android",
-            "com.twitter.android.lite"
+            "com.twitter.android.lite",
+            "com.zhiliaoapp.musically",
+            "com.ss.android.ugc.trill",
+            "com.instagram.android",
+            "com.android.chrome",
+            "com.brave.browser",
+            "com.microsoft.emmx",
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.youtube",
+            "org.telegram.messenger",
+            "com.reddit.frontpage"
         )
     }
 
     private lateinit var prefs: PrefsManager
     private lateinit var blocklist: BlocklistManager
-    private lateinit var classifier: NsfwClassifier
     private lateinit var overlayManager: OverlayBlurManager
-
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val worker = Executors.newSingleThreadExecutor()
-    private val isProcessing = AtomicBoolean(false)
-    private var lastScanTime = 0L
-    private val settleRunnable = Runnable { scanActiveWindow() }
+    private var lastSearchBlockTime = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         isServiceRunning = true
         prefs = PrefsManager(this)
         blocklist = BlocklistManager(this)
-        classifier = NsfwClassifier(this)
-        overlayManager = OverlayBlurManager(this)
+        overlayManager = OverlayBlurManager(this, preferAppOverlay = false)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString() ?: return
+        if (pkg != "com.android.systemui") {
+            currentForegroundPackage = pkg
+        }
 
+        // 1) Anti-tamper guard for Settings / Uninstall / Device Admin
         if (prefs.isAntiTamperEnabled && prefs.hasPin() && !prefs.isTemporarilyUnlocked()) {
             if (pkg == "com.android.settings" ||
                 pkg == "com.google.android.packageinstaller" ||
                 pkg == "com.android.packageinstaller"
             ) {
-                if (isSensitiveProteccionSettingsScreen(rootInActiveWindow)) {
-                    mainHandler.post { overlayManager.clearOverlays() }
-                    launchPinChallenge()
+                if (isSensitiveBlockerSettingsScreen(rootInActiveWindow)) {
+                    launchPinChallenge(null)
                     return
                 }
             }
         }
 
-        if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
-            mainHandler.post { overlayManager.clearOverlays() }
-            mainHandler.removeCallbacks(settleRunnable)
-            mainHandler.postDelayed(settleRunnable, 380L)
+        // 2) Locked App Blocker (X, TikTok, Instagram, etc.)
+        if (pkg != packageName && prefs.lockedAppPackages.contains(pkg) && !prefs.isTemporarilyUnlocked()) {
+            performGlobalAction(GLOBAL_ACTION_HOME)
+            launchPinChallenge(pkg)
             return
         }
 
-        scanActiveWindow()
-    }
+        // 3) Instant Explicit Search & Keyword Blocker across X, TikTok, IG, Browsers
+        if (prefs.isSearchGuardEnabled && SEARCH_GUARD_PACKAGES.contains(pkg)) {
+            val now = System.currentTimeMillis()
+            if (now - lastSearchBlockTime < 1500L) return
 
-    private fun scanActiveWindow() {
-        val root = rootInActiveWindow ?: return
-        val pkg = root.packageName?.toString() ?: return
-
-        if (!prefs.isAutoBlurEnabled || IGNORED_PACKAGES.contains(pkg) || pkg == "com.android.settings") {
-            mainHandler.post { overlayManager.clearOverlays() }
-            return
-        }
-
-        val now = System.currentTimeMillis()
-        if (now - lastScanTime < 550L || isProcessing.get()) return
-        lastScanTime = now
-
-        val mediaRects = mutableListOf<Rect>()
-        val textBlockedRects = mutableListOf<Rect>()
-        val isXApp = X_PACKAGES.contains(pkg)
-
-        collectTargetRects(root, mediaRects, textBlockedRects, isXApp)
-
-        if (mediaRects.isEmpty() && textBlockedRects.isEmpty()) {
-            mainHandler.post { overlayManager.clearOverlays() }
-            return
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && classifier.isModelLoaded && mediaRects.isNotEmpty()) {
-            isProcessing.set(true)
-            takeScreenshot(
-                Display.DEFAULT_DISPLAY,
-                worker,
-                object : TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: ScreenshotResult) {
-                        try {
-                            val hb = screenshot.hardwareBuffer
-                            val wrapped = Bitmap.wrapHardwareBuffer(hb, screenshot.colorSpace)
-                            val screenBmp = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
-                            wrapped?.recycle()
-                            hb.close()
-
-                            val flaggedRects = mutableListOf<Rect>()
-                            flaggedRects.addAll(textBlockedRects)
-
-                            if (screenBmp != null) {
-                                val sensitivity = prefs.blurSensitivity
-                                for (r in mediaRects.take(6)) {
-                                    val safeRect = Rect(
-                                        r.left.coerceIn(0, screenBmp.width - 1),
-                                        r.top.coerceIn(0, screenBmp.height - 1),
-                                        r.right.coerceIn(1, screenBmp.width),
-                                        r.bottom.coerceIn(1, screenBmp.height)
-                                    )
-                                    if (safeRect.width() < 80 || safeRect.height() < 80) continue
-                                    val crop = Bitmap.createBitmap(
-                                        screenBmp,
-                                        safeRect.left,
-                                        safeRect.top,
-                                        safeRect.width(),
-                                        safeRect.height()
-                                    )
-                                    val res = classifier.classify(crop, sensitivity)
-                                    crop.recycle()
-                                    if (res?.shouldBlur == true) {
-                                        flaggedRects.add(safeRect)
-                                    }
-                                }
-                                screenBmp.recycle()
-                            }
-
-                            if (flaggedRects.isNotEmpty()) {
-                                prefs.incrementBlurred(flaggedRects.size)
-                            }
-                            mainHandler.post { overlayManager.showBlurOverlays(flaggedRects) }
-                        } catch (_: Exception) {
-                        } finally {
-                            isProcessing.set(false)
-                        }
-                    }
-
-                    override fun onFailure(errorCode: Int) {
-                        isProcessing.set(false)
-                        if (textBlockedRects.isNotEmpty()) {
-                            mainHandler.post { overlayManager.showBlurOverlays(textBlockedRects) }
-                        }
-                    }
+            val eventText = event.text?.joinToString(" ") ?: ""
+            if (blocklist.containsExplicitKeyword(eventText) ||
+                hasExplicitTextInTree(rootInActiveWindow, 0)
+            ) {
+                lastSearchBlockTime = now
+                prefs.incrementBlockedSearch()
+                mainHandler.post {
+                    overlayManager.showBlackoutFlash(1400L)
+                    Toast.makeText(this, R.string.search_blocked_toast, Toast.LENGTH_SHORT).show()
                 }
-            )
-        } else if (textBlockedRects.isNotEmpty()) {
-            mainHandler.post { overlayManager.showBlurOverlays(textBlockedRects) }
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            }
         }
     }
 
-    private fun collectTargetRects(
-        node: AccessibilityNodeInfo?,
-        mediaOut: MutableList<Rect>,
-        textOut: MutableList<Rect>,
-        isXApp: Boolean
-    ) {
-        if (node == null) return
-        val className = node.className?.toString() ?: ""
-        val viewId = node.viewIdResourceName ?: ""
-        val desc = node.contentDescription?.toString()?.lowercase() ?: ""
-        val text = node.text?.toString()?.lowercase() ?: ""
+    private fun hasExplicitTextInTree(node: AccessibilityNodeInfo?, depth: Int): Boolean {
+        if (node == null || depth > 8) return false
+        val cls = node.className?.toString() ?: ""
+        val t = node.text?.toString() ?: ""
+        val desc = node.contentDescription?.toString() ?: ""
 
-        val bounds = Rect()
-        node.getBoundsInScreen(bounds)
-
-        val screenWidth = resources.displayMetrics.widthPixels
-        val screenHeight = resources.displayMetrics.heightPixels
-
-        val isReasonableMediaSize =
-            bounds.width() >= 180 &&
-            bounds.height() >= 150 &&
-            !(bounds.width() > screenWidth * 0.96 && bounds.height() > screenHeight * 0.92)
-
-        if (isReasonableMediaSize) {
-            val isMediaClass =
-                className.contains("Image", ignoreCase = true) ||
-                className.contains("Video", ignoreCase = true) ||
-                className.contains("SurfaceView", ignoreCase = true) ||
-                className.contains("TextureView", ignoreCase = true) ||
-                className.contains("PlayerView", ignoreCase = true) ||
-                className.contains("Drawee", ignoreCase = true)
-
-            val isXMediaNode = isXApp && (
-                viewId.contains("media", ignoreCase = true) ||
-                viewId.contains("video", ignoreCase = true) ||
-                viewId.contains("image", ignoreCase = true) ||
-                viewId.contains("tweet_media", ignoreCase = true) ||
-                desc.contains("image") ||
-                desc.contains("video") ||
-                desc.contains("gif") ||
-                desc.contains("صورة") ||
-                desc.contains("فيديو")
-            )
-
-            if (isMediaClass || isXMediaNode) mediaOut.add(bounds)
-        }
-
-        if (isXApp && prefs.isXStrictEnabled && bounds.width() >= 200 && bounds.height() >= 120) {
-            val combined = "$text $desc"
-            if (blocklist.sensitiveTextKeywords.any { combined.contains(it) }) {
-                textOut.add(bounds)
-            }
+        if ((cls.contains("EditText", ignoreCase = true) || t.length in 2..120) &&
+            (blocklist.containsExplicitKeyword(t) || blocklist.containsExplicitKeyword(desc))
+        ) {
+            return true
         }
 
         for (i in 0 until node.childCount) {
-            collectTargetRects(node.getChild(i), mediaOut, textOut, isXApp)
+            if (hasExplicitTextInTree(node.getChild(i), depth + 1)) return true
         }
+        return false
     }
 
-    private fun isSensitiveProteccionSettingsScreen(root: AccessibilityNodeInfo?): Boolean {
+    private fun isSensitiveBlockerSettingsScreen(root: AccessibilityNodeInfo?): Boolean {
         if (root == null) return false
         val texts = mutableListOf<String>()
         gatherTexts(root, texts, 0)
         val joined = texts.joinToString(" ").lowercase()
 
-        val mentionsApp = joined.contains("proteccion")
+        val mentionsApp = joined.contains("blocker")
         val mentionsDangerAction =
             joined.contains("uninstall") || joined.contains("إلغاء التثبيت") ||
             joined.contains("deactivate") || joined.contains("إلغاء التنشيط") ||
@@ -464,10 +843,11 @@ class ProteccionAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun launchPinChallenge() {
+    private fun launchPinChallenge(lockedPkg: String?) {
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra("require_pin_unlock", true)
+            if (lockedPkg != null) putExtra("locked_pkg", lockedPkg)
         }
         startActivity(intent)
     }
@@ -480,29 +860,27 @@ class ProteccionAccessibilityService : AccessibilityService() {
         isServiceRunning = false
         mainHandler.removeCallbacksAndMessages(null)
         mainHandler.post { overlayManager.clearOverlays() }
-        classifier.close()
-        worker.shutdownNow()
         super.onDestroy()
     }
 }
 EOF
 
-cat << 'EOF' > app/src/main/java/com/proteccion/app/ProteccionAdminReceiver.kt
-package com.proteccion.app
+cat << 'EOF' > app/src/main/java/com/blocker/app/BlockerAdminReceiver.kt
+package com.blocker.app
 
 import android.app.admin.DeviceAdminReceiver
 import android.content.Context
 import android.content.Intent
 
-class ProteccionAdminReceiver : DeviceAdminReceiver() {
+class BlockerAdminReceiver : DeviceAdminReceiver() {
     override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
         return context.getString(R.string.admin_disable_warning)
     }
 }
 EOF
 
-cat << 'EOF' > app/src/main/java/com/proteccion/app/BootReceiver.kt
-package com.proteccion.app
+cat << 'EOF' > app/src/main/java/com/blocker/app/BootReceiver.kt
+package com.blocker.app
 
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -515,8 +893,8 @@ class BootReceiver : BroadcastReceiver() {
         if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
         val prefs = PrefsManager(context)
         if (prefs.isVpnProtectionEnabled && VpnService.prepare(context) == null) {
-            val vpnIntent = Intent(context, ProteccionVpnService::class.java).apply {
-                action = ProteccionVpnService.ACTION_START
+            val vpnIntent = Intent(context, BlockerVpnService::class.java).apply {
+                action = BlockerVpnService.ACTION_START
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(vpnIntent)
@@ -524,375 +902,6 @@ class BootReceiver : BroadcastReceiver() {
                 context.startService(vpnIntent)
             }
         }
-    }
-}
-EOF
-
-cat << 'EOF' > app/src/main/java/com/proteccion/app/MainActivity.kt
-package com.proteccion.app
-
-import android.Manifest
-import android.app.admin.DevicePolicyManager
-import android.content.ComponentName
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.VpnService
-import android.os.Build
-import android.os.Bundle
-import android.provider.Settings
-import android.widget.EditText
-import android.widget.Toast
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
-import androidx.appcompat.app.AppCompatActivity
-import androidx.appcompat.app.AppCompatDelegate
-import androidx.core.content.ContextCompat
-import androidx.core.os.LocaleListCompat
-import com.proteccion.app.databinding.ActivityMainBinding
-
-class MainActivity : AppCompatActivity() {
-
-    private lateinit var binding: ActivityMainBinding
-    private lateinit var prefs: PrefsManager
-    private lateinit var dpm: DevicePolicyManager
-    private lateinit var adminComponent: ComponentName
-
-    private val vpnPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            if (result.resultCode == RESULT_OK) {
-                startVpnService()
-            } else {
-                Toast.makeText(this, R.string.vpn_permission_denied, Toast.LENGTH_SHORT).show()
-                refreshStatus()
-            }
-        }
-
-    private val notifPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        binding = ActivityMainBinding.inflate(layoutInflater)
-        setContentView(binding.root)
-
-        prefs = PrefsManager(this)
-        dpm = getSystemService(DevicePolicyManager::class.java)
-        adminComponent = ComponentName(this, ProteccionAdminReceiver::class.java)
-
-        requestNotificationPermissionIfNeeded()
-        setupListeners()
-
-        if (intent?.getBooleanExtra("require_pin_unlock", false) == true && prefs.hasPin()) {
-            showPinVerifyDialog {
-                prefs.grantTemporarySettingsUnlock()
-                Toast.makeText(this, R.string.temp_unlock_granted, Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        refreshStatus()
-    }
-
-    private fun setupListeners() {
-        binding.btnQuickLang.setOnClickListener {
-            val next = if (prefs.languageCode == "en") "ar-EG" else "en"
-            prefs.languageCode = next
-            AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(next))
-        }
-
-        binding.btnToggleVpn.setOnClickListener {
-            if (ProteccionVpnService.isRunning) {
-                if (prefs.hasPin()) {
-                    showPinVerifyDialog { stopVpnService() }
-                } else {
-                    stopVpnService()
-                }
-            } else {
-                val prepare = VpnService.prepare(this)
-                if (prepare != null) {
-                    vpnPermissionLauncher.launch(prepare)
-                } else {
-                    startVpnService()
-                }
-            }
-        }
-
-        binding.btnEnableAccessibility.setOnClickListener {
-            Toast.makeText(this, R.string.oppo_restricted_hint, Toast.LENGTH_LONG).show()
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        }
-
-        binding.btnEnableAdmin.setOnClickListener {
-            if (isDeviceAdminActive()) {
-                if (prefs.hasPin()) {
-                    showPinVerifyDialog {
-                        prefs.grantTemporarySettingsUnlock()
-                        dpm.removeActiveAdmin(adminComponent)
-                        refreshStatus()
-                    }
-                } else {
-                    dpm.removeActiveAdmin(adminComponent)
-                    refreshStatus()
-                }
-            } else {
-                val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
-                    putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
-                    putExtra(
-                        DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                        getString(R.string.admin_explanation)
-                    )
-                }
-                startActivity(intent)
-            }
-        }
-
-        binding.btnOpenSettings.setOnClickListener {
-            if (prefs.hasPin() && !prefs.isTemporarilyUnlocked()) {
-                showPinVerifyDialog {
-                    prefs.grantTemporarySettingsUnlock()
-                    startActivity(Intent(this, SettingsActivity::class.java))
-                }
-            } else {
-                startActivity(Intent(this, SettingsActivity::class.java))
-            }
-        }
-    }
-
-    private fun startVpnService() {
-        val intent = Intent(this, ProteccionVpnService::class.java).apply {
-            action = ProteccionVpnService.ACTION_START
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
-        }
-        binding.root.postDelayed({ refreshStatus() }, 400)
-    }
-
-    private fun stopVpnService() {
-        val intent = Intent(this, ProteccionVpnService::class.java).apply {
-            action = ProteccionVpnService.ACTION_STOP
-        }
-        startService(intent)
-        binding.root.postDelayed({ refreshStatus() }, 400)
-    }
-
-    private fun refreshStatus() {
-        val vpnOn = ProteccionVpnService.isRunning
-        val accOn = ProteccionAccessibilityService.isServiceRunning
-        val adminOn = isDeviceAdminActive()
-
-        updateBadge(binding.tvVpnStatus, vpnOn)
-        binding.btnToggleVpn.text = if (vpnOn) getString(R.string.btn_stop) else getString(R.string.btn_activate)
-
-        updateBadge(binding.tvAccStatus, accOn)
-        binding.btnEnableAccessibility.text = if (accOn) getString(R.string.btn_manage) else getString(R.string.btn_activate)
-
-        updateBadge(binding.tvAdminStatus, adminOn)
-        binding.btnEnableAdmin.text = if (adminOn) getString(R.string.btn_disable) else getString(R.string.btn_activate)
-
-        val activeModules = listOf(vpnOn, accOn, adminOn).count { it }
-        val percent = when (activeModules) {
-            3 -> 100
-            2 -> 67
-            1 -> 34
-            else -> 0
-        }
-        binding.progressShield.setProgress(percent, true)
-        binding.tvShieldPercent.text = "$percent%"
-        binding.tvOverallShield.text = when (activeModules) {
-            3 -> getString(R.string.shield_max)
-            1, 2 -> getString(R.string.shield_partial)
-            else -> getString(R.string.shield_off)
-        }
-
-        binding.btnQuickLang.text = if (prefs.languageCode == "en") "مصري" else "EN"
-        binding.tvBlockedCounter.text = prefs.blockedCount.toString()
-        binding.tvBlurredCounter.text = prefs.blurredCount.toString()
-    }
-
-    private fun updateBadge(badge: android.widget.TextView, active: Boolean) {
-        if (active) {
-            badge.text = getString(R.string.status_active)
-            badge.setTextColor(ContextCompat.getColor(this, R.color.accent_emerald))
-            badge.setBackgroundResource(R.drawable.bg_badge_active)
-        } else {
-            badge.text = getString(R.string.status_inactive)
-            badge.setTextColor(ContextCompat.getColor(this, R.color.accent_amber))
-            badge.setBackgroundResource(R.drawable.bg_badge_inactive)
-        }
-    }
-
-    private fun isDeviceAdminActive(): Boolean = dpm.isAdminActive(adminComponent)
-
-    private fun showPinVerifyDialog(onSuccess: () -> Unit) {
-        val view = layoutInflater.inflate(R.layout.dialog_pin, null)
-        val input = view.findViewById<EditText>(R.id.etPinInput)
-        AlertDialog.Builder(this)
-            .setTitle(R.string.pin_dialog_title)
-            .setView(view)
-            .setPositiveButton(R.string.ok) { _, _ ->
-                if (prefs.verifyPin(input.text.toString())) {
-                    onSuccess()
-                } else {
-                    Toast.makeText(this, R.string.pin_wrong, Toast.LENGTH_SHORT).show()
-                }
-            }
-            .setNegativeButton(R.string.cancel, null)
-            .show()
-    }
-
-    private fun requestNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-    }
-}
-EOF
-
-cat << 'EOF' > app/src/main/java/com/proteccion/app/SettingsActivity.kt
-package com.proteccion.app
-
-import android.os.Bundle
-import android.widget.EditText
-import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
-import androidx.appcompat.app.AppCompatActivity
-import androidx.appcompat.app.AppCompatDelegate
-import androidx.core.os.LocaleListCompat
-import com.proteccion.app.databinding.ActivitySettingsBinding
-
-class SettingsActivity : AppCompatActivity() {
-
-    private lateinit var binding: ActivitySettingsBinding
-    private lateinit var prefs: PrefsManager
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        binding = ActivitySettingsBinding.inflate(layoutInflater)
-        setContentView(binding.root)
-
-        prefs = PrefsManager(this)
-        setSupportActionBar(binding.toolbar)
-        supportActionBar?.setDisplayHomeAsUpEnabled(true)
-        supportActionBar?.title = getString(R.string.settings_title)
-
-        loadValues()
-        setupListeners()
-    }
-
-    private fun loadValues() {
-        binding.switchAutoBlur.isChecked = prefs.isAutoBlurEnabled
-        binding.switchXStrict.isChecked = prefs.isXStrictEnabled
-        binding.switchAntiBypass.isChecked = prefs.isAntiBypassDnsEnabled
-        binding.switchAntiTamper.isChecked = prefs.isAntiTamperEnabled
-
-        when (prefs.blurSensitivity) {
-            0 -> binding.rbNormal.isChecked = true
-            2 -> binding.rbMax.isChecked = true
-            else -> binding.rbStrict.isChecked = true
-        }
-
-        when (prefs.upstreamDns) {
-            "94.140.14.15" -> binding.rbDnsAdguard.isChecked = true
-            else -> binding.rbDnsCloudflare.isChecked = true
-        }
-
-        if (prefs.languageCode == "en") {
-            binding.rbLangEn.isChecked = true
-        } else {
-            binding.rbLangAr.isChecked = true
-        }
-        updateCustomDomainsCount()
-    }
-
-    private fun setupListeners() {
-        binding.switchAutoBlur.setOnCheckedChangeListener { _, checked ->
-            prefs.isAutoBlurEnabled = checked
-        }
-        binding.switchXStrict.setOnCheckedChangeListener { _, checked ->
-            prefs.isXStrictEnabled = checked
-        }
-        binding.switchAntiBypass.setOnCheckedChangeListener { _, checked ->
-            prefs.isAntiBypassDnsEnabled = checked
-        }
-        binding.switchAntiTamper.setOnCheckedChangeListener { _, checked ->
-            prefs.isAntiTamperEnabled = checked
-        }
-
-        binding.rgSensitivity.setOnCheckedChangeListener { _, checkedId ->
-            prefs.blurSensitivity = when (checkedId) {
-                R.id.rbNormal -> 0
-                R.id.rbMax -> 2
-                else -> 1
-            }
-        }
-
-        binding.rgDnsProvider.setOnCheckedChangeListener { _, checkedId ->
-            prefs.upstreamDns = when (checkedId) {
-                R.id.rbDnsAdguard -> "94.140.14.15"
-                else -> "1.1.1.3"
-            }
-        }
-
-        binding.rgLanguage.setOnCheckedChangeListener { _, checkedId ->
-            val targetLang = if (checkedId == R.id.rbLangEn) "en" else "ar-EG"
-            if (prefs.languageCode != targetLang) {
-                prefs.languageCode = targetLang
-                AppCompatDelegate.setApplicationLocales(
-                    LocaleListCompat.forLanguageTags(targetLang)
-                )
-            }
-        }
-
-        binding.btnSetPin.setOnClickListener {
-            val view = layoutInflater.inflate(R.layout.dialog_pin, null)
-            val input = view.findViewById<EditText>(R.id.etPinInput)
-            AlertDialog.Builder(this)
-                .setTitle(R.string.set_pin_title)
-                .setView(view)
-                .setPositiveButton(R.string.save) { _, _ ->
-                    val pin = input.text.toString().trim()
-                    if (pin.length >= 4) {
-                        prefs.setPin(pin)
-                        Toast.makeText(this, R.string.pin_saved, Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(this, R.string.pin_too_short, Toast.LENGTH_SHORT).show()
-                    }
-                }
-                .setNegativeButton(R.string.cancel, null)
-                .show()
-        }
-
-        binding.btnAddDomain.setOnClickListener {
-            val domain = binding.etCustomDomain.text.toString().trim().lowercase()
-            if (domain.contains(".")) {
-                val updated = prefs.customBlockedDomains.toMutableSet().apply { add(domain) }
-                prefs.customBlockedDomains = updated
-                binding.etCustomDomain.text?.clear()
-                updateCustomDomainsCount()
-                Toast.makeText(this, R.string.domain_added, Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this, R.string.domain_invalid, Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    private fun updateCustomDomainsCount() {
-        val count = prefs.customBlockedDomains.size
-        binding.tvCustomDomainsCount.text = getString(R.string.custom_domains_count, count)
-    }
-
-    override fun onSupportNavigateUp(): Boolean {
-        finish()
-        return true
     }
 }
 EOF

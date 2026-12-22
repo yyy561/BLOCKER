@@ -18,18 +18,32 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 import java.util.concurrent.TimeUnit
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 
 class PersonAndFemaleDetector(context: Context) {
 
-    private data class TrackedBox(val rect: Rect, val timestampMs: Long)
+    private data class TrackedBox(
+        val rect: Rect,
+        val vx: Float,
+        val vy: Float,
+        val timestampMs: Long
+    )
+
+    private data class ScoredBox(val rect: Rect, val score: Float)
 
     private var personInterpreter: Interpreter? = null
     private var personInputSize = 300
     private var personInputType = DataType.UINT8
     private var personByteBuffer: ByteBuffer? = null
     private var personPixels = IntArray(300 * 300)
+
+    private var yoloGenderInterpreter: Interpreter? = null
+    private var yoloInputSize = 192
+    private var yoloInputType = DataType.FLOAT32
+    private var yoloByteBuffer: ByteBuffer? = null
+    private var yoloPixels = IntArray(192 * 192)
 
     private var genderInterpreter: Interpreter? = null
     private var genderInputSize = 128
@@ -40,14 +54,14 @@ class PersonAndFemaleDetector(context: Context) {
     private val faceDetector = FaceDetection.getClient(
         FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-            .setMinFaceSize(0.06f)
+            .setMinFaceSize(0.05f)
             .build()
     )
 
     private var lastTrackedBoxes: List<TrackedBox> = emptyList()
 
     val isReady: Boolean
-        get() = genderInterpreter != null || personInterpreter != null
+        get() = yoloGenderInterpreter != null || genderInterpreter != null || personInterpreter != null
 
     init {
         personInterpreter = loadInterpreter(context, "person_detector.tflite")?.also { interp ->
@@ -59,6 +73,17 @@ class PersonAndFemaleDetector(context: Context) {
             personByteBuffer = ByteBuffer.allocateDirect(bpp * personInputSize * personInputSize * 3)
                 .apply { order(ByteOrder.nativeOrder()) }
             personPixels = IntArray(personInputSize * personInputSize)
+        }
+
+        yoloGenderInterpreter = loadInterpreter(context, "gender_detection.tflite")?.also { interp ->
+            val inTensor = interp.getInputTensor(0)
+            val shape = inTensor.shape()
+            if (shape.size >= 3) yoloInputSize = shape[1]
+            yoloInputType = inTensor.dataType()
+            val bpp = if (yoloInputType == DataType.UINT8) 1 else 4
+            yoloByteBuffer = ByteBuffer.allocateDirect(bpp * yoloInputSize * yoloInputSize * 3)
+                .apply { order(ByteOrder.nativeOrder()) }
+            yoloPixels = IntArray(yoloInputSize * yoloInputSize)
         }
 
         genderInterpreter = loadInterpreter(context, "gender_model.tflite")?.also { interp ->
@@ -102,68 +127,246 @@ class PersonAndFemaleDetector(context: Context) {
     ): List<Rect> {
         val now = System.currentTimeMillis()
         val personBoxes = detectPersons(frame, screenWidth, screenHeight, sensitivity)
-        val faces = detectFaces(frame, screenWidth, screenHeight)
-
-        val femaleThresh = when (sensitivity) {
-            0 -> 0.62f
-            2 -> 0.42f
-            else -> 0.50f
-        }
+        val yoloFemaleHeads = detectFemalesYolo(frame, screenWidth, screenHeight, sensitivity)
 
         val covers = ArrayList<Rect>()
         val usedPersonIndices = HashSet<Int>()
 
-        for (faceRect in faces) {
-            val femaleProb = classifyFemaleFace(frame, faceRect, screenWidth, screenHeight)
-            if (femaleProb >= femaleThresh) {
-                var matchedIdx = -1
-                var bestOverlap = 0
-                for (i in personBoxes.indices) {
-                    val p = personBoxes[i]
-                    val cx = faceRect.centerX()
-                    val cy = faceRect.centerY()
-                    if (cx in p.left..p.right && cy in p.top..p.bottom) {
-                        val area = p.width() * p.height()
-                        if (matchedIdx == -1 || area < bestOverlap) {
-                            matchedIdx = i
-                            bestOverlap = area
-                        }
+        // 1) Fast direct YOLO female detections (works even when side-profile or moving fast)
+        for (headRect in yoloFemaleHeads) {
+            val matchedIdx = findBestContainingPerson(headRect, personBoxes)
+            if (matchedIdx != -1) {
+                usedPersonIndices.add(matchedIdx)
+                covers.add(padForMotion(personBoxes[matchedIdx], screenWidth, screenHeight, 0.12f))
+            } else {
+                covers.add(expandFaceToBody(headRect, screenWidth, screenHeight))
+            }
+        }
+
+        // 2) Secondary ML Kit face + optional face-gender classifier
+        if (genderInterpreter != null) {
+            val faces = detectFaces(frame, screenWidth, screenHeight)
+            val femaleThresh = when (sensitivity) {
+                0 -> 0.60f
+                2 -> 0.40f
+                else -> 0.48f
+            }
+            for (faceRect in faces) {
+                val femaleProb = classifyFemaleFace(frame, faceRect, screenWidth, screenHeight)
+                if (femaleProb >= femaleThresh) {
+                    val matchedIdx = findBestContainingPerson(faceRect, personBoxes)
+                    if (matchedIdx != -1) {
+                        usedPersonIndices.add(matchedIdx)
+                        covers.add(padForMotion(personBoxes[matchedIdx], screenWidth, screenHeight, 0.12f))
+                    } else {
+                        covers.add(expandFaceToBody(faceRect, screenWidth, screenHeight))
                     }
-                }
-                if (matchedIdx != -1) {
-                    usedPersonIndices.add(matchedIdx)
-                    covers.add(padForMotion(personBoxes[matchedIdx], screenWidth, screenHeight, 0.08f))
-                } else {
-                    covers.add(expandFaceToBody(faceRect, screenWidth, screenHeight))
                 }
             }
         }
 
-        // Strict sensitivity (Max): also cover large unconfirmed person silhouettes if gender model unavailable
-        if (genderInterpreter == null && sensitivity == 2) {
+        // 3) Spatial continuity: if a person box overlaps a recently-confirmed female track, keep covering her full body
+        for (i in personBoxes.indices) {
+            if (usedPersonIndices.contains(i)) continue
+            val p = personBoxes[i]
+            val matchesRecent = lastTrackedBoxes.any { tracked ->
+                now - tracked.timestampMs <= 550L && iou(p, tracked.rect) >= 0.22f
+            }
+            if (matchesRecent) {
+                usedPersonIndices.add(i)
+                covers.add(padForMotion(p, screenWidth, screenHeight, 0.12f))
+            }
+        }
+
+        // 4) Strict fallback if both gender models missing and max sensitivity selected
+        if (yoloGenderInterpreter == null && genderInterpreter == null && sensitivity == 2) {
             for (p in personBoxes) {
-                covers.add(padForMotion(p, screenWidth, screenHeight, 0.06f))
+                covers.add(padForMotion(p, screenWidth, screenHeight, 0.10f))
             }
         }
 
         val merged = mergeOverlapping(covers)
         if (merged.isNotEmpty()) {
-            lastTrackedBoxes = merged.map { TrackedBox(it, now) }
+            lastTrackedBoxes = merged.map { cur ->
+                val prev = findClosestPrev(cur, lastTrackedBoxes)
+                val dt = if (prev != null) (now - prev.timestampMs).coerceAtLeast(16L) else 0L
+                val vx = if (prev != null && dt in 16L..350L) {
+                    (cur.centerX() - prev.rect.centerX()) / dt.toFloat()
+                } else 0f
+                val vy = if (prev != null && dt in 16L..350L) {
+                    (cur.centerY() - prev.rect.centerY()) / dt.toFloat()
+                } else 0f
+                TrackedBox(cur, vx, vy, now)
+            }
             return merged
         }
 
-        // Anti-flicker motion persistence (260ms) during fast video movement
-        val recent = lastTrackedBoxes.filter { now - it.timestampMs <= 260L }.map { it.rect }
-        if (recent.isEmpty()) {
-            lastTrackedBoxes = emptyList()
+        // 5) Fast motion persistence with velocity prediction (up to 280ms)
+        val extrapolated = ArrayList<Rect>()
+        val kept = ArrayList<TrackedBox>()
+        for (tb in lastTrackedBoxes) {
+            val dt = now - tb.timestampMs
+            if (dt <= 280L) {
+                val dx = (tb.vx * dt * 0.65f).toInt()
+                val dy = (tb.vy * dt * 0.65f).toInt()
+                val moved = Rect(
+                    (tb.rect.left + dx).coerceIn(0, screenWidth - 1),
+                    (tb.rect.top + dy).coerceIn(0, screenHeight - 1),
+                    (tb.rect.right + dx).coerceIn(1, screenWidth),
+                    (tb.rect.bottom + dy).coerceIn(1, screenHeight)
+                )
+                extrapolated.add(moved)
+                kept.add(tb)
+            }
         }
-        return recent
+        lastTrackedBoxes = kept
+        return extrapolated
+    }
+
+    private fun detectFemalesYolo(
+        frame: Bitmap,
+        screenW: Int,
+        screenH: Int,
+        sensitivity: Int
+    ): List<Rect> {
+        val interp = yoloGenderInterpreter ?: return emptyList()
+        val buf = yoloByteBuffer ?: return emptyList()
+
+        val scaled = if (frame.width == yoloInputSize && frame.height == yoloInputSize) {
+            frame
+        } else {
+            Bitmap.createScaledBitmap(frame, yoloInputSize, yoloInputSize, false)
+        }
+        buf.rewind()
+        scaled.getPixels(yoloPixels, 0, yoloInputSize, 0, 0, yoloInputSize, yoloInputSize)
+        if (scaled !== frame) scaled.recycle()
+
+        val isUint8 = yoloInputType == DataType.UINT8
+        for (pixel in yoloPixels) {
+            val r = (pixel shr 16) and 0xFF
+            val g = (pixel shr 8) and 0xFF
+            val b = pixel and 0xFF
+            if (isUint8) {
+                buf.put(r.toByte())
+                buf.put(g.toByte())
+                buf.put(b.toByte())
+            } else {
+                buf.putFloat(r / 255.0f)
+                buf.putFloat(g / 255.0f)
+                buf.putFloat(b / 255.0f)
+            }
+        }
+
+        val outShape = interp.getOutputTensor(0).shape()
+        val numBoxes = if (outShape.size >= 2) outShape[1] else 2268
+        val numAttrs = if (outShape.size >= 3) outShape[2] else 7
+        val output = Array(1) { Array(numBoxes) { FloatArray(numAttrs) } }
+        interp.run(buf, output)
+
+        val minConf = when (sensitivity) {
+            0 -> 0.48f
+            2 -> 0.27f
+            else -> 0.36f
+        }
+
+        val candidates = ArrayList<ScoredBox>()
+        val rows = output[0]
+        for (i in 0 until numBoxes) {
+            val row = rows[i]
+            if (numAttrs < 7) continue
+            val obj = normalizeProb(row[4])
+            if (obj < minConf * 0.7f) continue
+
+            val maleP = normalizeProb(row[5])
+            val femaleP = normalizeProb(row[6])
+            val femaleConf = obj * femaleP
+            if (femaleConf < minConf) continue
+            if (sensitivity < 2 && femaleP < maleP * 0.90f) continue
+
+            val rx = row[0]
+            val ry = row[1]
+            val rw = row[2]
+            val rh = row[3]
+            val isNormalized = rx <= 1.5f && ry <= 1.5f && rw <= 1.5f && rh <= 1.5f
+            val normX = if (isNormalized) rx else rx / yoloInputSize.toFloat()
+            val normY = if (isNormalized) ry else ry / yoloInputSize.toFloat()
+            val normW = if (isNormalized) rw else rw / yoloInputSize.toFloat()
+            val normH = if (isNormalized) rh else rh / yoloInputSize.toFloat()
+
+            val left = ((normX - normW * 0.5f) * screenW).toInt().coerceIn(0, screenW - 1)
+            val top = ((normY - normH * 0.5f) * screenH).toInt().coerceIn(0, screenH - 1)
+            val right = ((normX + normW * 0.5f) * screenW).toInt().coerceIn(left + 1, screenW)
+            val bottom = ((normY + normH * 0.5f) * screenH).toInt().coerceIn(top + 1, screenH)
+
+            if (right - left >= 16 && bottom - top >= 16) {
+                candidates.add(ScoredBox(Rect(left, top, right, bottom), femaleConf))
+            }
+        }
+        return nms(candidates, 0.45f)
+    }
+
+    private fun normalizeProb(v: Float): Float =
+        if (v < 0f || v > 1f) (1f / (1f + exp(-v))) else v
+
+    private fun nms(boxes: List<ScoredBox>, iouThresh: Float): List<Rect> {
+        if (boxes.isEmpty()) return emptyList()
+        val sorted = boxes.sortedByDescending { it.score }
+        val kept = ArrayList<Rect>()
+        for (cand in sorted) {
+            val overlaps = kept.any { iou(it, cand.rect) > iouThresh }
+            if (!overlaps) kept.add(cand.rect)
+        }
+        return kept
+    }
+
+    private fun findBestContainingPerson(headOrFace: Rect, personBoxes: List<Rect>): Int {
+        var matchedIdx = -1
+        var bestArea = Int.MAX_VALUE
+        val cx = headOrFace.centerX()
+        val cy = headOrFace.centerY()
+        for (i in personBoxes.indices) {
+            val p = personBoxes[i]
+            val inside = cx in p.left..p.right && cy in p.top..p.bottom
+            val overlaps = Rect.intersects(headOrFace, p) && iou(headOrFace, p) >= 0.08f
+            if (inside || overlaps) {
+                val area = p.width() * p.height()
+                if (area < bestArea) {
+                    matchedIdx = i
+                    bestArea = area
+                }
+            }
+        }
+        return matchedIdx
+    }
+
+    private fun findClosestPrev(cur: Rect, prevs: List<TrackedBox>): TrackedBox? {
+        var best: TrackedBox? = null
+        var bestScore = 0.15f
+        for (tb in prevs) {
+            val score = iou(cur, tb.rect)
+            if (score > bestScore) {
+                bestScore = score
+                best = tb
+            }
+        }
+        return best
+    }
+
+    private fun iou(a: Rect, b: Rect): Float {
+        val left = max(a.left, b.left)
+        val top = max(a.top, b.top)
+        val right = min(a.right, b.right)
+        val bottom = min(a.bottom, b.bottom)
+        if (right <= left || bottom <= top) return 0f
+        val inter = (right - left).toFloat() * (bottom - top).toFloat()
+        val union = (a.width() * a.height() + b.width() * b.height()).toFloat() - inter
+        return if (union > 0f) inter / union else 0f
     }
 
     private fun detectFaces(frame: Bitmap, screenW: Int, screenH: Int): List<Rect> {
         return try {
             val image = InputImage.fromBitmap(frame, 0)
-            val faces = Tasks.await(faceDetector.process(image), 65, TimeUnit.MILLISECONDS)
+            val faces = Tasks.await(faceDetector.process(image), 55, TimeUnit.MILLISECONDS)
             val scaleX = screenW.toFloat() / frame.width
             val scaleY = screenH.toFloat() / frame.height
             faces.map { face ->
@@ -195,12 +398,16 @@ class PersonAndFemaleDetector(context: Context) {
         val fh = (screenFaceRect.height() * frame.height / screenH.toFloat()).toInt().coerceIn(2, frame.height - fy)
 
         val crop = Bitmap.createBitmap(frame, fx, fy, fw, fh)
-        val scaled = Bitmap.createScaledBitmap(crop, genderInputSize, genderInputSize, true)
-        if (crop != frame) crop.recycle()
+        val scaled = if (fw == genderInputSize && fh == genderInputSize) {
+            crop
+        } else {
+            Bitmap.createScaledBitmap(crop, genderInputSize, genderInputSize, true)
+        }
+        if (scaled !== crop && crop !== frame) crop.recycle()
 
         buf.rewind()
         scaled.getPixels(genderPixels, 0, genderInputSize, 0, 0, genderInputSize, genderInputSize)
-        if (scaled != crop) scaled.recycle()
+        if (scaled !== frame) scaled.recycle()
 
         val isUint8 = genderInputType == DataType.UINT8
         for (pixel in genderPixels) {
@@ -223,12 +430,7 @@ class PersonAndFemaleDetector(context: Context) {
         val output = Array(1) { FloatArray(numClasses) }
         interp.run(buf, output)
 
-        return if (numClasses >= 2) {
-            // Standard [male, female] softmax output
-            output[0][1]
-        } else {
-            output[0][0]
-        }
+        return if (numClasses >= 2) output[0][1] else output[0][0]
     }
 
     private fun detectPersons(
@@ -240,10 +442,14 @@ class PersonAndFemaleDetector(context: Context) {
         val interp = personInterpreter ?: return emptyList()
         val buf = personByteBuffer ?: return emptyList()
 
-        val scaled = Bitmap.createScaledBitmap(frame, personInputSize, personInputSize, false)
+        val scaled = if (frame.width == personInputSize && frame.height == personInputSize) {
+            frame
+        } else {
+            Bitmap.createScaledBitmap(frame, personInputSize, personInputSize, false)
+        }
         buf.rewind()
         scaled.getPixels(personPixels, 0, personInputSize, 0, 0, personInputSize, personInputSize)
-        if (scaled != frame) scaled.recycle()
+        if (scaled !== frame) scaled.recycle()
 
         val isUint8 = personInputType == DataType.UINT8
         for (pixel in personPixels) {
@@ -274,20 +480,20 @@ class PersonAndFemaleDetector(context: Context) {
         interp.runForMultipleInputsOutputs(arrayOf(buf), outputs)
 
         val minScore = when (sensitivity) {
-            0 -> 0.52f
-            2 -> 0.36f
-            else -> 0.44f
+            0 -> 0.50f
+            2 -> 0.34f
+            else -> 0.42f
         }
 
         val result = ArrayList<Rect>()
-        val n = min(10, count[0].toInt().coerceAtLeast(10))
+        val n = count[0].toInt().coerceIn(0, 10)
         for (i in 0 until n) {
             if (classes[0][i].toInt() == 0 && scores[0][i] >= minScore) {
                 val top = (boxes[0][i][0] * screenH).toInt().coerceIn(0, screenH - 1)
                 val left = (boxes[0][i][1] * screenW).toInt().coerceIn(0, screenW - 1)
                 val bottom = (boxes[0][i][2] * screenH).toInt().coerceIn(top + 1, screenH)
                 val right = (boxes[0][i][3] * screenW).toInt().coerceIn(left + 1, screenW)
-                if (right - left >= 50 && bottom - top >= 50) {
+                if (right - left >= 45 && bottom - top >= 45) {
                     result.add(Rect(left, top, right, bottom))
                 }
             }
@@ -299,10 +505,10 @@ class PersonAndFemaleDetector(context: Context) {
         val w = face.width()
         val h = face.height()
         return Rect(
-            (face.left - (w * 0.95f).toInt()).coerceIn(0, screenW - 1),
-            (face.top - (h * 0.55f).toInt()).coerceIn(0, screenH - 1),
-            (face.right + (w * 0.95f).toInt()).coerceIn(1, screenW),
-            (face.bottom + (h * 2.80f).toInt()).coerceIn(1, screenH)
+            (face.left - (w * 1.15f).toInt()).coerceIn(0, screenW - 1),
+            (face.top - (h * 0.60f).toInt()).coerceIn(0, screenH - 1),
+            (face.right + (w * 1.15f).toInt()).coerceIn(1, screenW),
+            (face.bottom + (h * 3.10f).toInt()).coerceIn(1, screenH)
         )
     }
 
@@ -340,11 +546,13 @@ class PersonAndFemaleDetector(context: Context) {
     fun close() {
         try {
             personInterpreter?.close()
+            yoloGenderInterpreter?.close()
             genderInterpreter?.close()
             faceDetector.close()
         } catch (_: Exception) {
         }
         personInterpreter = null
+        yoloGenderInterpreter = null
         genderInterpreter = null
     }
 }
@@ -410,10 +618,14 @@ class NsfwClassifier(context: Context) {
         val interp = interpreter ?: return NsfwResult(false, false)
         val buf = buffer ?: return NsfwResult(false, false)
 
-        val scaled = Bitmap.createScaledBitmap(bitmap, inputSize, inputSize, false)
+        val scaled = if (bitmap.width == inputSize && bitmap.height == inputSize) {
+            bitmap
+        } else {
+            Bitmap.createScaledBitmap(bitmap, inputSize, inputSize, false)
+        }
         buf.rewind()
         scaled.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
-        if (scaled != bitmap) scaled.recycle()
+        if (scaled !== bitmap) scaled.recycle()
 
         val isUint8 = inputType == DataType.UINT8
         for (pixel in pixels) {
@@ -833,7 +1045,7 @@ class BlockerScreenGuardService : Service() {
                     (!prefs.isFemaleBlurEnabled && !prefs.isNsfwBlurEnabled)
                 ) {
                     mainHandler.post { overlayManager.clearOverlays() }
-                    Thread.sleep(220)
+                    Thread.sleep(160)
                     continue
                 }
 
@@ -881,12 +1093,12 @@ class BlockerScreenGuardService : Service() {
                         }
                     }
                 }
-                Thread.sleep(28)
+                Thread.sleep(10)
             } catch (_: InterruptedException) {
                 break
             } catch (_: Exception) {
                 try {
-                    Thread.sleep(100)
+                    Thread.sleep(60)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -1565,9 +1777,11 @@ class BlockerAccessibilityService : AccessibilityService() {
 
         val mentionsApp = joined.contains("blocker") || joined.contains("الدرع")
         val mentionsDangerAction =
-            joined.contains("uninstall") || joined.contains("إلغاء التثبيت") || joined.contains("حذف") ||
+            joined.contains("uninstall") || joined.contains("إلغاء التثبيت") ||
+            joined.contains("الغاء التثبيت") || joined.contains("حذف") || joined.contains("إزالة") ||
             joined.contains("deactivate") || joined.contains("إلغاء التنشيط") ||
-            joined.contains("force stop") || joined.contains("إيقاف إجباري") ||
+            joined.contains("إلغاء التفعيل") || joined.contains("force stop") ||
+            joined.contains("إيقاف إجباري") || joined.contains("ايقاف اجباري") ||
             joined.contains("device admin") || joined.contains("مسؤول الجهاز") ||
             joined.contains("accessibility") || joined.contains("إمكانية الوصول") ||
             joined.contains("app info") || joined.contains("معلومات التطبيق")
